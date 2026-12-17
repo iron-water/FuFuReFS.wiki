@@ -1,74 +1,141 @@
-# 工作区复用、批处理与调优参数
+# 5. 工作区复用、批处理、共享依赖与调优参数
 
-[返回首页](https://github.com/iron-water/FuFuReFS/wiki) · [English](https://github.com/iron-water/FuFuReFS/wiki/English) · [源码目录 `src/FuFuReFS.Store`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store)
+[中文首页](https://github.com/iron-water/FuFuReFS/wiki) · [English Version](https://github.com/iron-water/FuFuReFS/wiki/EN-Reuse-Batches-and-Tuning) · [源码目录 `src/FuFuReFS.Store`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store)
 
----
-
-## 1. 架构路线选型对照
-
-在设计上层构建系统、AI 编程代理或测试调优引擎时，建议按任务模式匹配路线：
-
-| 负载形态 | 首选能力 | 原因 |
-| --- | --- | --- |
-| 多进程并行、彼此路径独立且冷目录数量中等 | `SnapshotStore.Fork` + `DestroyDeferred` | 每份都是普通独立可写目录，互不干扰，ReFS 簇共享零物理膨胀且首发即增量 |
-| 单机可信串行短任务（如连续跑测试/格式化/编译同一分支） | `store.EnableWorkspaceReuse("main")` + `Destroy` 或 `workspace.Refork()` | 通过 USN 窗口 + 身份核验只修补变更文件，复用同一物理树可获数十倍吞吐提升 |
-| 需要同时读文件、小范围改代码，只在偶尔跑命令时才要实体目录 | `LogicalWorkspace` + `ChangeSet` + `GetExecutionRoot` + `UsePageIndex` | 纯改写无需建几万个实体文件，开启二进制页索引连冷重开也仅数毫秒至几十毫秒 |
-| 单次同时衍生 2–1,024 份逻辑或实体分支执行同模板任务 | `BeginWorkspaceBatch` | 验证一次通用 `WorkspaceBatchPlan` 并复用到全部受锚点保护的子分支，控制峰值并发 |
-| ext4 / NTFS 无 CoW 卷上保存上百个大文件迭代或上万小文件长期草稿 | `CompactWorkspace`（`SmallPackStore` + `ExtentStore`） | 极高空间压缩与大文件仅重分块编辑，随时通过 `Publish` 无损发布回标准 v2 |
+当工作区进入高并发或高频重复交付场景时，合理搭配复用池、有界批处理、只读依赖 Junction 挂载与 `StoreOptions` 调优参数可以带来数量级级别的吞吐与资源改善。
 
 ---
 
-## 2. 工作区复用（`EnableWorkspaceReuse` / `Refork` / `WarmPool`）
+## 1. 四大工作区路线架构决策树
+
+1. **任务是否不需要跑外部进程/命令行，只在当前进程读写搜索或改写少数文件？**
+   - 是 → 直接用 **`LogicalWorkspace` + `ChangeSet`**（10k–300k 大树加上 `UsePageIndex = true`），**彻底免掉磁盘文件夹建删成本**。
+2. **工作区所在分区是否支持写时复制（如 Windows ReFS）？**
+   - **不支持（NTFS / ext4 / 跨卷）且面临长时间多轮大/小文件草稿** → 使用 **`CompactWorkspace`**（`SmallPackStore` + FastCDC `ExtentStore`），只在最终公布结果时写入 v2 分代。
+3. **支持 CoW 且必须在磁盘上跑外部工具（编译器/Shell/单测）？**
+   - **互不信任、并发多分支、且生命周期较长** → 使用普通 **`Fork` + `DestroyDeferred`**（或先读少数配置启动用 `ForkDeferred`）。
+   - **同一可信负载在同路径或同分支上连续运行十几次、几十次短任务** → 启用 **`store.EnableWorkspaceReuse("main")`**，利用 USN 窗口修复取代 10k 文件冷建冷删。
+
+---
+
+## 2. 可信工作区高频复用：`EnableWorkspaceReuse`、`Refork` 与 `WarmPool`
 
 [`WorkspaceReuse.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/WorkspaceReuse.cs) · [`Refork.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/Refork.cs) · [`WarmPool.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/WarmPool.cs)
 
 ```csharp
-using var pool = store.EnableWorkspaceReuse("main"); // 默认容量 1，无后台推测补池抢占 I/O
-await pool.WarmAsync(1);                              // 可选：提前冷建并采样一次身份基线
+// 在同分支同卷上启用复用（默认按需维护 1 个闲置目录，不开启后台推测补池以免抢占前台 I/O）
+using var pool = store.EnableWorkspaceReuse("main", new WarmPoolOptions
+{
+    Capacity = 1,
+    AutoRefill = false
+});
 
-using var first = store.Fork("main", workDir);
-// 运行任务一（停止写者后）...
-first.Destroy();                                      // 同卷改名回收到私有池并按 USN 增量修复至最新分支头
+// 可选：正式压测/轮次开始前预建好首份目录（含 ReFS 初始身份采样）
+await pool.WarmAsync(1);
 
-using var second = store.Fork("main", workDir);       // 直接从复用池零新建领出已验干净目录
-using var third = second.Refork();                    // 若同路径可连续复用，一步放弃未提交改动并重置为当前分支头
+using (var first = store.Fork("main", @"R:\slot-1"))
+{
+    // ...外部工具编辑并运行...
+    first.Destroy(); // 归还至私有池并在卷上依据冻结游标以 USN 增量修复至当前分支头
+}
+
+// 下一轮直接零建树领出！
+using var second = store.Fork("main", @"R:\slot-1");
+
+// 若调用方可以在原地连续使用完全相同的物理路径，用 Refork() 一步清理未提交本地修改并重置到最新头：
+using var third = second.Refork();
 third.Destroy();
-Console.WriteLine(pool.Snapshot());
+
+Console.WriteLine(pool.Snapshot()); // 输出 ColdRents / Adopted / Recycled / Reforked / RecycleMisses
 ```
 
-- **信任与安全契约**：`EnableWorkspaceReuse` / `Refork` / `WarmPool` **不是安全隔离边界**。调用 `Destroy()` 或 `Refork()` 前必须停止该工作区的所有外部进程并关闭打开的文件句柄。
-- **验证机制**：复用前根据冻结游标检查区间 USN V3 日志与文件身份；支持普通编辑、增删及文件/目录移动直接增量修复。若遇到日志断层/回绕、外部链接或超限变更，安全放弃复用并同期回退完整冷重克隆。**闲置复用证明仅存在于进程内存内**，进程异常重启不会收编来历不明的残余池目录。
-- **关于 `AutoRefill`**：实践表明对于高频率交付负载，关闭投机性后台补池（`EnableWorkspaceReuse` 默认设置，即通过归还与 `Refork` 闭合周期）的均摊延迟与空间稳定性显著优于后台并发抢占式 `AutoRefill = true`。另手动构造 `WarmPool` 也继续提供按 `AdvanceRatio`（默认 `0.2`）前移与保守 `ReturnForReuse()` 接口。
+### 机制与严格边界
+1. **安全与隔离红线（极重要）**：复用池**绝不是多租户安全沙箱**！在调用 `Destroy()` 或 `Refork()` 之前，调用方必须确保上一轮的所有子进程已经完全退出且所有打开的文件句柄均已关闭，并且仅将私有工作区与池目录开放给同一可信上下文。
+2. **USN 证明与回退规则**（[`RecycleProof.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/RecycleProof.cs)、[`RecyclePatch.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/RecyclePatch.cs)）：
+   - 复用核查读取自交付冻结的 USN 游标起至归还时刻的全部卷变更记录，结合工作区内已记录 `FileId` 定向重算并复原被改、新增、删除或改名移动的路径（连同替换写回哈希二次验证）。
+   - 如果发生**日志溢出/截断/重置、存在符号链接或 Junction、包含未处理备选数据流（ADS）、被排除策略覆盖或分支变化过大**，系统安全拒绝复用并立即同步销毁该目录，退回全新的 `Fork`（不隐式降级一致性）。
+3. **不跨进程重启留存**：闲置证明仅保留于进程内存。进程结束、`Dispose()` 池句柄或重启时不会把来历不明的遗留目录偷偷收编进新池。重启后请使用持久化工作区绑定 `OpenWorkspace()` 恢复正式工作区。
+4. **手动预热池 `WarmPool` 与 `AutoRefill`**：
+   - 手动创建 `new WarmPool(store, "main", options)` 支持按 `AdvanceRatio`（默认 `0.2`，即变化条目占新头比例不超过 20%）与 `RepairByteRatio`（默认 `0.05`）原位滚前，并支持 `lease.ReturnForReuse()`。
+   - **关于 `AutoRefill = true`**：多轮交错压测表明，在短任务高频率交付时，盲目开启后台 `AutoRefill` 反而常与前台编辑/检验争抢磁盘并发；因此 `EnableWorkspaceReuse` 默认采用零后台推测补池、靠归还与 `Refork` 串联闭环的路线，实测 100 轮连续命中可达 100% 且均摊周期仅冷建的 1/15–1/30。
 
 ---
 
-## 3. 并行分批、只读共享依赖、冲突巡检与后端契约
+## 3. 多分支批量编排：`BeginWorkspaceBatch`
 
-- **受控批处理 `BeginWorkspaceBatch`**（[`WorkspaceBatch.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/WorkspaceBatch.cs)）：
-  - 每次支持最多 `Count <= 1024` 个隔离分支，最大并发度 `MaxParallelism <= 64`；提供 `BranchAsync`、`PlanAsync`、`ForkAsync`、`EditAsync`、`CheckpointAsync`、`ReleaseAsync` 与全自动 `RunAsync`。
-  - 默认启用自适应并发宽度（`AdaptiveParallelism = true`），整组锚定源代防止期间被 GC 误删；单个分支异常互不传染。
-- **只读共享依赖 `SharedDependencies.ReadOnly`**（[`SharedDependencies.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/SharedDependencies.cs)）：
-  - 通过带识别标记的 Windows Junction 将不变依赖目录（例如 `node_modules` 或大型只读资产库）零拷贝映射入多个工作区；`Clone` / `Delete` 均不穿越联接目标。注意 NTFS/ReFS 权限下联接只做防呆不替代只读权限保护，源依赖目录必须保持只读不被工具写入。
-- **并发冲突巡检 `ConflictWatch`**（[`ConflictWatch.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/ConflictWatch.cs)）：跨多工作区监听并行编辑路径冲突（Windows 上走 USN 增量监听，日志不可用时显式退回全扫）。
-- **后端能力契约 `IWorkspaceBackend`**（[`Backend.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/Backend.cs)）：统一抽象 `WorkspaceHandle` 与 `WorkspaceCapability` 能力位，内置 `RefsWorkspaceBackend` 与 `PhysicalCopyWorkspaceBackend`。
+[`WorkspaceBatch.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/WorkspaceBatch.cs)
+
+当需要对同一基线一次性派发多个独立分支（如批量跑 8–64 组对照参数、平行修复多个文件或测试一组矩阵）：
+
+```csharp
+var batchPlan = new WorkspaceBatchPlan()
+    .CreateDirectory("ci")
+    .WriteText("ci/mode.txt", "fast\n")
+    .EditText("config.json", "\"debug\": false", "\"debug\": true");
+
+using var batch = store.BeginWorkspaceBatch(new WorkspaceBatchOptions
+{
+    SourceBranch = "main",
+    BranchPrefix = "matrix-job",
+    Directory = @"R:\batch-runs",
+    Count = 8,                    // 上限 MaxItems = 1024
+    MaxParallelism = 4,           // 上限 MaxParallelismLimit = 64
+    AdaptiveParallelism = true,   // 动态调整轮宽（false 则严格跑满轮宽）
+    DeleteBranches = false,       // 退出时是否清理还停留在批次头的临时分支
+    Metadata = new CommitMetadata { Caller = "batch-runner" }
+}, batchPlan);
+
+var reports = await batch.RunAsync(async (item, ct) =>
+{
+    // item.Path 即第 i 路独立的普通可写工作区
+    await RunJobInDirectoryAsync(item.Path, ct);
+});
+```
+
+- **一次规划 N 路复用**：验证一次 `WorkspaceBatchPlan` 直接写入各个隔离分支，自动用一个锚点分支固定住基线代直至 `batch.Dispose()`，防期间 GC 回收。
+- **阶段门与失败隔离**：除整套串联 `RunAsync` 外，还拆解暴露 `BranchAsync` → `PlanAsync` → `ForkAsync` → `EditAsync` → `CheckpointAsync` → `ReleaseAsync`。单个条目的异常记录在 `WorkspaceBatchItemResult.Error` 而不连坐取消其它兄弟任务；并发推进同一阶段会被显式拒绝而非死锁。
 
 ---
 
-## 4. `StoreOptions` 调优参数速查表
+## 4. 只读共享依赖（`SharedDependencies`）、冲突巡检与后端扩展
+
+### 只读共享依赖（Windows Junction）
+[`SharedDependencies.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/SharedDependencies.cs)
+
+对于大型只读依赖子树（如数百 MB 的 `node_modules` 或预编译二进制缓存），可以通过 `SharedDependencies.ReadOnly` 将共享源直接以带专有标记的重解析点挂载进工作区实现真正的 0 写入零拷贝：
+- **`FuFuReFS` / `Store` 不跟随重解析点**：执行 `Clone`、`Checkpoint` 与 `DeleteDirectory` / `Destroy` 时，绝不会误删源依赖目录；
+- **安全警告**：Windows Junction 不阻塞通过链接往源目标目录写文件！请结合外部只读策略或保证工具不会原地修改挂载的共享依赖；如果工具必须写入依赖（如在内部安装新包），请使用独立可写克隆而不要共用挂载点。
+
+### 多工作区冲突巡检：`ConflictWatch`
+[`ConflictWatch.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/ConflictWatch.cs)
+
+`ConflictWatch` 同进程内按**每个卷共享单一 USN 会话**监听多个并发活跃工作区目录，在 `Poll()` 时汇报哪两个工作区同时碰了同一相对路径或互相包含的子树（如出现 `Journal` 遗失或超预算，通过 `WatchFallback` 通知切回周期性全盘校验绝不漏报；单实例边界 `MaxEntries = 1,000,000`、`MaxBufferedRecords = 100,000`、`MaxRecordsPerPoll = 250,000`）。
+
+### 通用后端抽象：`IWorkspaceBackend`
+[`Backend.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/Backend.cs)
+
+上层应用应按 `WorkspaceCapability` 能力位编程（而不硬编码依赖具体磁盘类型），内置两大开箱即用实现：
+- **`RefsWorkspaceBackend.Open(root, options)`**：提供完整分代工作区、块克隆、增量检测点、原子 CAS 发布与延迟分叉支持；
+- **`PhysicalCopyWorkspaceBackend`**：强制以物理复制模式运行同一契约便于隔离校验与测试对照。
+
+---
+
+## 5. `StoreOptions` 全参数深入调优表
 
 定义于 [`Model.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/Model.cs)：
 
-| 选项 | 默认值 | 用途与权衡 |
-| --- | --- | --- |
-| `ReadIndexCacheEntries` | `131_072` | 单实例最近一代平坦路径表缓存上限（含文件/目录/链接总数）；`0` 关闭 |
-| `UsePageIndex` | `false` | 开启后逻辑查询、稀疏 `ChangeSet`、`Stat`、`OpenRead` 优先使用 `BuildPageIndex` 生成的可丢弃页索引 |
-| `CompactEvery` | `32` | 存储增量链长度达到此阈值时自动写入完整基表并清零深度 |
-| `RotateAfter` | `8_000` | 单属主在 ReFS 接近引用计数阈值时按此提示轮换物理副本（实际安全兜底以 `Auto` Error 347 回退为准） |
-| `MaxCopyWorkers` | `0` *(不限)* | 同一 `SnapshotStore` 实例跨并发 `Apply` 操作的文件复制上限；`0` 表示各自独立调度 |
-| `MaxPendingReclaims` / `MaxPendingReclaimBytes` | `16` / `8 GiB` | `DestroyDeferred` 异步回收准入队列计数与逻辑字节门禁 |
-| `JournalScanLimit` | `8_000_000` | 每次流式工作区扫描与复用核查的 USN 最大记录上限 |
-| `SharedSmallFileEntries` / `ShareWholeFiles` | `0` / `false` | 启用有界 SHA-256 属主去重（对大量重复内容显著省空间；完全唯一树建议保持关闭以维持快速导入流水线） |
-| `PersistSmallFileHints` / `SharedSmallFileReadBytes` | `false` / `4 MiB` | 可选持久化小文件去重提示目录及单次 Windows `Apply` 的内存读回上限 |
-| `TrustMetadataOnRescan` | `false` | 仅在确信无同大小同时间戳原地写时允许在日志断裂后信任元数据免重算 SHA-256 |
-| `ForkReadAheadBytes` | `0` | 冷分叉后同步预读大文件（`>= 8 MiB`）总预算；会增加 `Fork` 耗时，通常保留默认 `0` |
-| `CollectTimings` | `false` | 启用 `store.TakeTimings()` 分阶段计时统计 |
+| 参数名 | 默认值 | 内部作用 | 实操建议与注意事项 |
+| --- | --- | --- | --- |
+| **`ReadIndexCacheEntries`** | `131_072` | 缓存本 `SnapshotStore` 实例最近使用的一代平坦路径表条目上限（含目录/文件/链接总数）；`0` 为禁用 | 若仓库超出 `131k` 条目或跨进程冷重开频繁，开启 `UsePageIndex = true` + `BuildPageIndex` 比盲目调大此内存缓存更省内存和冷启动时间 |
+| **`UsePageIndex`** | `false` | 开启后逻辑工作区读写点查、`GlobPage` 与稀疏 `ChangeSet` 提交优先查询 `locks/pages-v1/` | 对 `10k–300k` 大库**强烈推荐开启**（记得在发布主要基线头后执行一次 `BuildPageIndex`）；小库或完全只用单次冷 `Fork` 的流程可保留默认 |
+| **`CompactEvery`** | `32` | 存储链连续累加多少代后自动落盘一份全量快照并归零深度 | 更小值增加全清单写频率，更大值加长最坏读链时间，默认 `32` 为最佳折中 |
+| **`RotateAfter`** | `8_000` | 属主累计参与克隆多少次后自动切出热轮换副本规避 ReFS ~8,175 引用上限 | 仅作为启发式提前分流；真正兜底由 `Auto` 捕捉 Error 347 执行 |
+| **`MaxCopyWorkers`** | `0` | 同一 `SnapshotStore` 实例内**跨并发 `Fork`/`Apply` 操作**共享的总复制并发预算；`0` 表示各自受 `CloneOptions.MaxParallelism`（默认 8）支配 | 若单机同时并发启 4 路大库克隆导致 NVMe 队列阻塞，可适当设为 `8`–`12` 限制跨任务抢占 |
+| **`SharedSmallFileEntries`** | `0` *(关闭)* | 在本实例启用高重复小文件（`< 4096 B`）按 SHA-256 复用同一不可变属主的能力；`PersistSmallFileHints` 可持久化到 `locks/small-owners.bin`（上限 16 MiB） | **唯一内容树切勿打开**（开启会禁用导入并行流水线并增加二次查重 I/O）；仅对确实存在大量重复小文件（如几十份几乎相同的生成物/依赖模板）开启 |
+| **`ShareWholeFiles`** | `false` | 将上述按内容去重查表扩大到所有文件尺寸（含 `ChangeSet` 产出，未指定容量时默认 `65,536` 项） | 同上，按需开启，不改变 GC 根追踪边界 |
+| **`SharedSmallFileReadBytes`** | `4 MiB` | Windows 同次 `Apply` 内小文件命中去重时的内存读回共享字节上限（`0` 关闭读复用但仍保留磁盘属主去重） | 适用于同一热小文件在单次克隆中被成百个目标目录项引用的去重场景 |
+| **`MaxPendingReclaims` / `MaxPendingReclaimBytes`** | `16` / `8 GiB` | 限制 `DestroyDeferred` 队列同时积压等待后台清扫的目录数与逻辑字节上限 | 防止瞬间释放几十 GiB 时把待删区彻底写爆磁盘可用空间 |
+| **`JournalScanLimit`** | `8_000_000` | 单次工作区增量扫描/复用证明允许读取的最多 USN 记录数 | 设小可防卷上其他海量活动造成日志读过慢，但可能增加全扫回退频率 |
+| **`ForkReadAheadBytes`** | `0` *(关闭)* | 冷分叉完成后立刻按预算同步预读新建的 `>= 8 MiB` 大文件进入 OS 页缓存 | 仅当确定分叉后紧接着就要读取特定大文件且实测划算时打开；默认关闭避免无端放大 `Fork` 耗时 |
+| **`TrustMetadataOnRescan`** | `false` | 丢失 USN 连续性后是否信任 `FileId + 长度 + 修改时间` 免重哈希校验 | 开启后有漏掉同长同修改时间原地覆盖的风险！严格一致性工作流请保持 `false` |
+| **`CollectTimings`** | `false` | 是否统计分阶段明细供 `store.TakeTimings()` 读取 | 正常生产关闭，性能排查时在单独调试实例打开 |

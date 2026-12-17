@@ -1,63 +1,186 @@
-# 合并、历史追踪与本地备份
+# 4. 合并、历史追溯、回收与本地备份
 
-[返回首页](https://github.com/iron-water/FuFuReFS/wiki) · [English](https://github.com/iron-water/FuFuReFS/wiki/English) · [源码目录 `src/FuFuReFS.Store`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store)
+[中文首页](https://github.com/iron-water/FuFuReFS/wiki) · [English Version](https://github.com/iron-water/FuFuReFS/wiki/EN-Merge-History-and-Backup) · [源码目录 `src/FuFuReFS.Store`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store)
+
+本篇覆盖分支自动合并、`MergeRules` 策略 DSL、交互式断点可续冲突会话 `MergeSession`、统一补丁 `UnifiedPatch`、跨重命名追踪的 `GetFileBlame`、有界垃圾回收 / 异步销毁与基于内容分块的增量本地备份。
 
 ---
 
-## 1. 无工作区合并、规则解析与 `MergeSession` 冲突解决
+## 1. 无目录分支合并与声明式 `MergeRules`
 
-- **无目录三方合并 `MergeBranches`**（[`BranchMerge.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/BranchMerge.cs)、[`Merge.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/Merge.cs)）：直接按共同祖先规划并发布（**ours 是目标分支 `destination`**，theirs 是 `source`）；可选传入 `expectedSource` 锚定已审阅的源端提交；无共同祖先或存在多个最佳共同祖先时显式冲突失败。
-- **声明式合并规则 `MergeRules`**（[`MergePolicy.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/MergePolicy.cs)）：
-  - `MergeRules.Parse` / `TryParse` 按顺序解析 `pattern => strategy`（如 `docs/** => ours`、`**/*.txt => content-merge`、`** => conflict`）；绝不序列化、自动加载或执行外部脚本；`ExportText()` 导出规范规则文本，`MatchWithReceipt(path)` 返回命中的规则序号与策略。
-  - 内置流式行合并器 [`TextMerge.Merge`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/TextMerge.cs)（单版本限制 8 MiB / 50,000 行；`MergeRules.AutoText` 预绑文本合并规则；二进制或重叠冲突直接转为冲突而不破坏文件）。
-- **交互式、可持久化的冲突裁决会话 `MergeSession`**（[`MergeSession.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/MergeSession.cs)）：
+[`BranchMerge.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/BranchMerge.cs) · [`Merge.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/Merge.cs) · [`MergePolicy.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/MergePolicy.cs) · [`TextMerge.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/TextMerge.cs)
+
+`store.MergeBranches(source, destination, expectedHead, rules, expectedSource)` 无需在磁盘建立任何临时文件夹，直接在快照间执行合并并原子推送 `destination`（**在 FuFuReFS 中：`Ours` = 目标分支 `destination`，`Theirs` = 合入源 `source`**）：
+- 先计算唯一最佳共同祖先 `FindMergeBase(ours, theirs)`（若存在多个最佳祖先或历史已被 `CurrentOnly` 截断导致无共同祖先，则严密失败不乱猜）；
+- 自动识别 **Already-contained**（已是祖先无需写）、**Fast-forward** 与 **Three-way merge**；
+- `expectedSource` 可选用来锁定经过代码审阅的具体源端提交，防止在准备发布瞬间他人又往 `source` 追加未审阅提交。
+
+### 声明式规则 DSL：`MergeRules`
 
 ```csharp
-var rules = MergeRules.Parse("docs/** => ours\n**/*.txt => content-merge\n** => conflict\n");
-var session = MergeSession.Open(store, "feature", "main", expectedMainHead, expectedFeatureHead, rules);
-foreach (var conflict in session.Conflicts) Console.WriteLine($"{conflict.RelativePath}: {conflict.Detail}");
+var rules = MergeRules.Parse("""
+    # 第一条匹配即生效
+    docs/** => ours
+    **/*.txt => content-merge
+    assets/** => theirs
+    ** => conflict
+    """);
 
-session.Resolve("assets/logo.bin", MergeSessionAction.Theirs);
-session.ResolveContent("notes/status.txt", "state=ready\n"u8);
-
-using (var fs = File.Create(sessionFile)) session.Save(fs);
-using var saved = File.OpenRead(sessionFile);
-var resumed = MergeSession.Restore(store, saved);
-var result = resumed.Apply(TextMerge.Merge);
+string canonical = rules.ExportText();
+var receipt = rules.MatchWithReceipt("docs/architecture.md");
+Console.WriteLine($"Winning rule #{receipt.RuleIndex}: {receipt.Pattern} => {receipt.Strategy}");
 ```
 
-- 每次 `Resolve` / `ResolveContent` 仅绑定字面路径并立即按目标树规则核对；`Save`/`Restore` 持久化带摘要检验的裁决内容而不含回调委托；`Apply` 仅当所有冲突清空且两端分支头仍在期待位置时原子发布一次（`Unresolve` / `Reset` / `Abandon` 可控撤回）。
+- **安全与纯声明性**：`MergeRules.Parse` / `TryParse` 只解析受限策略名（`ours`、`theirs`、`content-merge`、`conflict`）及规则边界（`MergeRuleTextOptions`：默认 `MaxTextBytes = 1 MiB`、`MaxRules = 4096`、`MaxLineLength = 1024`、`MaxPatternLength = 512`）。绝不包含、导入或执行任何脚本或回调；`ExportText()` 严格校验可逆性。
+- **文本行合并器 `TextMerge`**：
+  - `MergeRules.AutoText` 预配置为 `ContentMerger = TextMerge.Merge` + `"** => content-merge"`。
+  - `TextMerge.Merge` 执行有界三方行合并（每份输入上限 `8 MiB` 与 `50,000` 行，Diff 单元格预算 `32,000,000`）。遇二进制字节（NUL / 非法 UTF-8）、重叠修改或双方无共同基准各自新建文件时，一律安全转为冲突绝不破坏文件；调用 `TextMerge.Preview` 可输出含标准 `<<<<<<< ours` / `||||||| base` / `=======` / `>>>>>>> theirs` 冲突标记的预览文本。
 
 ---
 
-## 2. 统一补丁、持久化身份与审计元数据
+## 2. 交互式、跨进程可恢复的 `MergeSession`
 
-- **`UnifiedPatch`**（[`UnifiedPatch.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/UnifiedPatch.cs)）：`ExportUnifiedPatch(from, to, ...)` 导出受跟踪可变文本文件的统一补丁（若含超限/非 UTF-8 改动会显式报错而非静默丢弃）；`PreviewUnifiedPatch` 在只读状态下验证头指针并预报文件变更；`ApplyUnifiedPatch` 在严格核对上下文行、行号、BOM 与末尾无换行标记后一次性写入 `ChangeSet`，头过期时返回 `Published == false` 且不隐式变基。
-- **持久化 `LogicalId` 与明确重命名**（[`LogicalIdentity.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/LogicalIdentity.cs)）：每个由现代写入器触碰的跟踪条目均携带独立于物理 `FileId` 与路径的 `LogicalId` GUID；跨越修改与压缩点仍保持同一 `LogicalId`（复制 `Copy` 生成新身份）。合并规划与历史溯源严格依赖 `LogicalId`，**绝不凭文件 SHA-256 猜测重命名**。
-- **审计元数据 `CommitMetadata`**（[`CommitMetadata.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/CommitMetadata.cs)）：支持通过 `ChangeSet.Metadata`、`Workspace.Checkpoint(ct, metadata)`、`MergeRules.AuditMetadata` 与批处理选项写入 `Caller`、`Message`、`Origin` 与 `CorrelationId`，并可通过 `GetCommitMetadata`、`GetCommitStatistics`、`GetCommit` 与分页游标 `ListCommits` 回读。
+[`MergeSession.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/MergeSession.cs)
+
+当自动合并产生冲突需要人工、IDE 或 LLM 逐个文件审阅并逐一敲定去留（甚至跨多次重启逐步审完），使用 `MergeSession`：
+
+```csharp
+var rules = MergeRules.Parse("**/*.txt => content-merge\n** => conflict\n");
+var session = MergeSession.Open(store, "feature", "main", expectedMainHead, expectedFeatureHead, rules);
+
+foreach (var c in session.Conflicts)
+    Console.WriteLine($"Conflict at {c.RelativePath}: {c.Detail}");
+
+// 对某个二进制冲突明确选远端，对某个文本冲突传入最终手工裁定内容
+session.Resolve("assets/banner.png", MergeSessionAction.Theirs);
+session.ResolveContent("src/Version.txt", "2.0.1\n"u8);
+
+// 导出到受保护临时状态文件（可选）：绝不持久化委托代码，内容按 base64 + SHA-256 核对
+using (var outStream = File.Create(@"R:\temp\merge-state.json"))
+    session.Save(outStream);
+
+// ...在另一进程中恢复后最终发布（仅传纯内容合并回调，已手动裁决的条目无需再合并）...
+using var inStream = File.OpenRead(@"R:\temp\merge-state.json");
+var resumed = MergeSession.Restore(store, inStream);
+var pub = resumed.Apply(TextMerge.Merge);
+```
+
+### 裁决保护不变量
+- **逐字精确**：`Resolve` / `ResolveContent` 仅绑定一个字面路径，不可充当通配符、不能覆写兄弟路径，也不能篡改已经被 `MergePlanner` 判定为无冲突的自动合并结果；
+- **状态可回退**：提供 `Unresolve(path)`、`Reset()` 与不发布直接退出关闭的 `Abandon()`；
+- **发布期失败闭合**：每次操作及最终 `Apply()` 都会重验两端 `expectedHead` / `expectedSource` 与仓库状态；仍有未解决冲突、策略改变导致结果不可落树或任意端已被别人先行推进时均立刻拒绝并不改写仓库，先成功发布者胜出 CAS。
 
 ---
 
-## 3. 历史、差异、重命名追踪 Blame 与诊断
+## 3. 统一补丁（`UnifiedPatch`）、持久化 `LogicalId` 与审计 `CommitMetadata`
 
-- **历史查询、差异与恢复**：`ListGenerations`、`GetFileHistory`、`GetFileContents`、`DiffLogical`、`DiffLogicalDelta`（当两端位于同一存储祖先链且无身份覆盖时，直接折叠双方增量仅检查涉事路径，显著快于全树比对；否则安全回退全量比对）、`DiffFile`、`RestoreFile(branch, expectedHead, path, from)`。
-- **重命名追踪 Blame（`GetFileBlame`）**（[`FileHistoryBlame.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/FileHistoryBlame.cs)）：
-  - 默认 `FileBlameOptions.FollowRenames = false`（仅按相同路径向上追溯），严格保持向后兼容。
-  - 开启 `FollowRenames = true` 后，当文件在父代中改路径或随祖先目录整体改名时，依据当前条目的持久 `LogicalId` 精确匹配唯一逻辑父代继续追踪，并在 `BlameLine.OriginPath` 中记录该行最初归属的历史路径。
-  - 遇到没有持久 `LogicalId` 的旧格式路径派生条目、父代存在旧格式条目导致无法排除歧义、`HistoryTruncated`、删除后重建同名同内容文件或复制副本时，诚实以 `BlameOrigin.HistoryBoundary` 中止并置 `Complete = false`，绝不猜重命名。
-- **维护前诊断**：`ListBranches()`、`ListWorkspaces()`、`GetWorkspaceStatus(root)`、`InspectRetention()`、`InspectRecovery()`（上报 `.building` 残留暂存代、中断队列中的 `reclaims`、以及未完成分叉）、`MeasurePayloads()` 与 `CheckIntegrity()`。
+### 严格文本补丁：`UnifiedPatch`
+[`UnifiedPatch.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/UnifiedPatch.cs)
+
+```csharp
+string patch = store.ExportUnifiedPatch(fromGen, toGen, new UnifiedPatchExportOptions
+{
+    ContextLines = 3,
+    NewLine = UnifiedPatchNewLine.Preserve
+});
+
+var preview = store.PreviewUnifiedPatch("main", store.Head("main"), patch);
+if (preview.CanApply && preview.HeadMatches)
+{
+    var applied = store.ApplyUnifiedPatch("main", preview.ExpectedHead, patch);
+    Console.WriteLine($"Published={applied.Published}, Head={applied.Head}");
+}
+```
+
+- **绝对精确核验**：跳过未跟踪或 `SnapshotOnly` 项，但若修改中包含非 UTF-8 二进制文件或超出选项边界，会立即报错而不是静默忽略导出。`ApplyUnifiedPatch` 精确检查每个 hunk 的行号、上下文行、被删行、BOM 及末尾 `\ No newline at end of file` 标记；头指针过期直接返回 `Published = false`，绝不靠模糊位置匹配强行打补丁。
+
+### 持久化 `LogicalId` 与操作审计 `CommitMetadata`
+- **`LogicalIdentity.cs`**（[`LogicalIdentity.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/LogicalIdentity.cs)）：每个现代写入器触碰过的文件均分配独立持久化的 `Guid LogicalId`：随编辑与存储压缩保留不变，`Move` 改名时完整继承，而 `Copy` 产生全新身份。`GetLogicalId(gen, path)` 与 `TraceIdentity(gen, path, limit)` 沿第一父代只跟踪**确凿记录过的明确改名**——在合并与追踪里**绝不用 SHA-256 哈希相似度猜重命名**（碰见删除/互换/分支同名占据即按规则报冲突而非误合并）。
+- **`CommitMetadata.cs`**（[`CommitMetadata.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/CommitMetadata.cs)）：可在 `ChangeSet.Metadata`、`Workspace.Checkpoint(ct, metadata)`、`MergeRules.AuditMetadata` 与 `WorkspaceBatchOptions.Metadata` 写入 `Caller`、`Message`、`Origin`、`CorrelationId`（长度受限 `MaxIdentifierBytes = 128` / `MaxMessageBytes = 1024`，控制字符与全空记录拒绝）。随后通过 `GetCommitMetadata`、`GetCommit`、`ListCommits`（按逻辑一父分页游标）与 `GetCommitStatistics` 查询（统计实时从清单计算而不额外写易失效计数）。
 
 ---
 
-## 4. 有界垃圾回收、延迟目录销毁与本地分块备份
+## 4. 历史查询、跨重命名 `GetFileBlame` 与 Store 诊断
 
-- **分代垃圾回收 `CollectGarbage` 与预算预测 `ForecastGarbage`**（[`Retention.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/Retention.cs)）：
-  - GC 根包含所有分支头、`Pin` 固定的代、以及受保护工作区的 `Base` / `Current`（设置 `KeepClosedWorkspaces = false` 可释放已关闭完整绑定）。
-  - 默认保留每个根沿 `LogicalParents` 最短距离内的最近 `KeepLast = 32` 层内容以及 `RetentionWindow` 内的代；过期代保留可读清单结构并在清除数据后打上 `data.reclaimed` 标记（仅当显式设置 `CurrentOnly = true` 时截断历史）。
-  - `BudgetBytes`、`MaxDeletes`、`MaxReclaimedBytes`、`TimeBudget` 与 `DeferredRetire` 控制每次扫描后的安全回收步长；操作前先用 `DryRun = true` 或 `ForecastGarbage` + `PlanBatches` 评估收益。
-- **可恢复的异步目录释放 `DestroyDeferred`**（[`Reclamation.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/Reclamation.cs)）：
-  - 先验证根身份并将回收意图落盘，受 `MaxPendingReclaims`（默认 `16`）与 `MaxPendingReclaimBytes`（默认 `8 GiB`）门限保护；在 Windows ReFS 上当日志窗口连续、无策略过滤且受影响条目可控时，直接通过 **USN 增量估算精确逻辑字节** 跳过全树枚举，否则自动安全回退全树扫描。
-  - 通过同卷原子改名进入 `reclaims/` 后立即释放调用方目录路径；后台线程池并行清理且跨重启自动续清，或调用 `await store.DrainReclaimsAsync()` 显式等待排空并收回异常详情。
-- **增量分块本地备份 `LocalBackup` 与 `ChunkStore`**（[`LocalBackup.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/LocalBackup.cs)、[`ChunkStore.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/ChunkStore.cs)）：
-  - 将可达代与清单按 64 KiB–1 MiB 内容分块写入共享 `ChunkStore`（有序 Merkle 根 + 整文件 SHA-256 校验）。
-  - `LocalBackupOptions.Strict`（默认）每次全量重读验证全部属主字节；`LocalBackupOptions.Incremental`（`ReuseVerifiedObjects`）对同一恢复路径、摘要、长度、时间戳和属性未变的不可变属主复用前次快照经校验的 Chunk/Merkle 配方（被篡改对象自动计数 `RejectedObjects` 并失败关闭），随后可用 `LocalBackup.Verify` / `Restore`（需同一平台且目标不存在）/ `List` / `Collect` 全周期管理。
+### 重命名追踪 Blame (`FileBlameOptions.FollowRenames`)
+[`FileHistoryBlame.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/FileHistoryBlame.cs)
+
+```csharp
+var blame = store.GetFileBlame(head, "docs/renamed-guide.md", new FileBlameOptions
+{
+    FollowRenames = true, // 默认 false（兼容旧版仅按同路径回溯）
+    FollowMergedParents = true,
+    MaxGenerations = 128,
+    MaxLines = 20_000,
+    MaxBytes = 8 << 20
+});
+
+foreach (var line in blame.Lines)
+    Console.WriteLine($"L{line.Line}: [{line.Origin}] gen={line.Generation} originPath={line.OriginPath} | {line.Text}");
+```
+
+`GetFileBlame` 返回的每一行由 5 种严格证明语义的 `BlameOrigin` 标注出处：
+1. **`Proven`**：已证实该行在所有可读直系逻辑父代中均不存在，确认为此代首次引入。
+2. **`HistoryBoundary`**：遇到 `CurrentOnly` 历史截断、祖先清单缺失，或启用 `FollowRenames = true` 时遇到**没有持久 `LogicalId` 的旧格式路径派生条目 / 存在多条目共用同一身份的歧义 / 父代旧格式阻断连续性证明**——诚实在此停止并标 `Complete = false`，绝不猜测内容来源。
+3. **`Unverified`**：祖先版本载荷已被 GC 回收（`data.reclaimed`）、为非文本二进制或超尺寸字节上限而无法核对。
+4. **`LimitReached`**：达到 `MaxGenerations` 遍历深度限制。
+5. **`DiffLimit`**：行比对开销触发 `MaxDiffCells` 预算上限。
+
+### 逻辑增量差异 `DiffLogicalDelta` 与运维诊断
+- **`DiffLogicalDelta(from, to, options)`**（[`DeltaCompare.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/DeltaCompare.cs)）：只要 `from` 与 `to` 落回同一存储祖先链且无身份覆盖（如分叉首次补丁叠加），即可仅解码双端增量触及的路径集合算出精确差异（比整树全载入 `DiffLogical` 快几个数量级），否则自动安全退回完整比对并汇报于 `Mode` / `Fallback` / `CommonAncestor`；`RestoreFile(branch, expectedHead, path, fromGen)` 精确复原指定单文件或其在目标代的删除状态。
+- **健康巡检全集合**（[`StoreDiagnostics.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/StoreDiagnostics.cs)）：
+  - `ListBranches()`、`ListWorkspaces()`、`GetWorkspaceStatus(dir)`
+  - `InspectRetention()`（评估各代保留原因与可裁剪边界）
+  - `InspectRecovery()`（扫描 `.building` 半成品暂存代、异常留存的 `reclaims/` 队列记录、`Incomplete = true` 未完成分叉）
+  - `MeasurePayloads()`（区分各代逻辑大小与唯一属主统计，注意 CoW 卷物理块实占需另测分配簇）
+  - `CheckIntegrity()`（全库结构、清单校验摘要与活引用载荷盘点验证）
+
+---
+
+## 5. 有界垃圾回收、`DestroyDeferred` 与增量 `LocalBackup`
+
+### 分代 GC 与预测（`Retention.cs`）
+
+```csharp
+var forecast = store.ForecastGarbage(new GarbageCollectionOptions { BudgetBytes = 500L << 20 });
+Console.WriteLine($"可释放={forecast.ReclaimableBytes}, 仍超出预算={forecast.ShortfallBytes}");
+
+var gc = store.CollectGarbage(new GarbageCollectionOptions
+{
+    KeepLast = 32,                  // 每个受保护根默认保留最近 32 层逻辑祖先的可还原内容
+    RetentionWindow = TimeSpan.Zero,
+    BudgetBytes = 500L << 20,       // >0 仅在总逻辑字节超预算时启动回收
+    MaxDeletes = 2_000,             // 单次步长控制
+    MaxReclaimedBytes = 1L << 30,
+    TimeBudget = TimeSpan.FromSeconds(5),
+    DeferredRetire = true,          // 大目录交给异步队列释放
+    DryRun = false
+});
+```
+
+- **不可丢失保护根**：所有分支头 `heads/`、`pins/` 以及所有受保护工作区的 `Base` 和 `Current`（传 `KeepClosedWorkspaces = false` 可释放已安全关闭的完整绑定，未完成分叉直到显式解除才放行）。
+- **只清字节保留清单历史（除非显式截断）**：超出保留层数/窗口的历史代首先清理其专属无引用属主文件并在其代目录落盘 `data.reclaimed`，其历史清单结构仍然可读以支撑逻辑 Diff；只有明确传入 `CurrentOnly = true` 时才会改写各根为全量独立清单并丢弃老历史（同时标 `HistoryTruncated = true`）。
+- **注意边界**：已经写入 `data.reclaimed` 并被删除字节的老代，即使后续调大 `KeepLast` 也不会“复活”数据。
+
+### 异步延迟销毁目录 `DestroyDeferred`（`Reclamation.cs`）
+- 调用 `workspace.DestroyDeferred()`（确保全部写者与句柄已关闭）：
+  1. 校验队列限额：`MaxPendingReclaims`（默认 `16` 项）与 `MaxPendingReclaimBytes`（默认 `8 GiB`）。
+  2. **USN 免全扫估算加速**（Windows ReFS）：若工作区具有稳定基线、未启用 `Policy` 过滤、零链路且窗口内无结构变化或超 256 个脏目录，直接利用增量记录叠加基线索引算清实际物理目录逻辑总字节，省去全树扫描枚举时间（通常下降 13%–46%）；其余一切情况安全退回完整 `DirectoryIdentities.Visit`。
+  3. 写入持久化意图记录并原子将工作区**同卷改名**迁入私有 `reclaims/` 目录后**立即解除绑定并返回释放原路径**（`ReclaimReceipt.Queued == true`）。
+  4. 后台线程池安全核对身份并清理 `reclaims/`；进程重启打开 Store 时自动续清，调用 `await store.DrainReclaimsAsync()` 可等待全面排空（注意取消等待不会杀死已经安全的后台清理，而是交由下一次生命周期续完）。
+
+### 去重与增量校验本地备份：`LocalBackup` + `ChunkStore`
+
+```csharp
+// 严格模式（默认）：完整读取并重新切片核验所有在役元数据与属主
+var fullSnap = store.BackupTo(@"E:\backups\proj");
+
+// 增量模式：对之前同路径同摘要同长度时间戳的不可变属主安全复用已验配方（防篡改复查仍执行）
+var incSnap = store.BackupTo(@"E:\backups\proj", LocalBackupOptions.Incremental);
+Console.WriteLine($"Reused={incSnap.ReusedObjects}, Read={incSnap.ReadObjects}, Rejected={incSnap.RejectedObjects}");
+
+LocalBackup.Verify(@"E:\backups\proj", incSnap.SnapshotId);
+LocalBackup.Restore(@"E:\backups\proj", incSnap.SnapshotId, @"R:\restored-store");
+```
+
+- **机制**：所有元数据和载荷按 **64 KiB – 1 MiB** 变长内容切块存入私有 `objects/`（[`ChunkStore.cs`](https://github.com/iron-water/FuFuReFS/blob/main/src/FuFuReFS.Store/ChunkStore.cs)），以有序 Merkle 树根 + 全文件 SHA-256 校验；清单 `snapshots/<id>.json` 由原子改名生效；仅备份仓库受控数据及清单（故意不导出私有工作区绑定目录路径以免恢复时制造无效或越权锁定）。恢复目标必须是不存在的新空路径且同操作系统。支持 `LocalBackup.List` 与 `LocalBackup.Collect(root, keepSnapshotIds)`。
